@@ -6,8 +6,13 @@
 //! License: Attribution-NonCommercial-NoDerivatives 4.0 International (CC BY-NC-ND 4.0).
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
+pub mod qecp;
+pub mod qecp_envelope;
 pub mod version_pinning_and_api_surface;
+pub use qecp::*;
+pub use qecp_envelope::*;
 pub use version_pinning_and_api_surface::*;
 
 // ============================================================================
@@ -342,24 +347,11 @@ impl QapYamlLdQ42Descriptor {
 // 3. CRYPTOGRAPHIC HASH & CRC32C HELPERS
 // ============================================================================
 
+/// Computes the FIPS 180-4 SHA-256 32-byte cryptographic digest of `bytes`.
 pub fn compute_entry_digest32(bytes: &[u8]) -> [u8; 32] {
-    let mut s = [
-        0x6a09_e667_f3bc_c908_u64,
-        0xbb67_ae85_84ca_a73b_u64,
-        0x3c6e_f372_fe94_f82b_u64,
-        0xa54f_f53a_5f1d_36f1_u64,
-    ];
-    for (i, &b) in bytes.iter().enumerate() {
-        let lane = i & 3;
-        s[lane] ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        s[lane] = s[lane].rotate_left(19).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        s[(lane + 1) & 3] ^= s[lane].rotate_right(11);
-    }
-    let mut out = [0u8; 32];
-    for (i, word) in s.iter().enumerate() {
-        out[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
-    }
-    out
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher.finalize().into()
 }
 
 pub fn hex_encode(bytes: &[u8]) -> String {
@@ -369,6 +361,33 @@ pub fn hex_encode(bytes: &[u8]) -> String {
         let _ = write!(&mut s, "{b:02x}");
     }
     s
+}
+
+pub fn hex_decode(hex_str: &str) -> Result<Vec<u8>, String> {
+    let trimmed = hex_str.trim();
+    if trimmed.len() % 2 != 0 {
+        return Err(format!(
+            "Hex string has odd length ({})",
+            trimmed.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(trimmed.len() / 2);
+    let bytes = trimmed.as_bytes();
+    for i in (0..bytes.len()).step_by(2) {
+        let hi = decode_hex_nibble(bytes[i])?;
+        let lo = decode_hex_nibble(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn decode_hex_nibble(b: u8) -> Result<u8, String> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(format!("Invalid hexadecimal character {:?}", b as char)),
+    }
 }
 
 pub fn compute_crc32c(bytes: &[u8]) -> u32 {
@@ -386,6 +405,54 @@ pub fn compute_crc32c(bytes: &[u8]) -> u32 {
 // ============================================================================
 // 4. .QAP (QAP\0 V1) PAGE-ALIGNED CONTAINER WRITER & ZERO-COPY READER
 // ============================================================================
+
+/// Domain-separation label for `.qap` detached QECP signatures (`signatures/qecp.sig`).
+pub const QAP_SIGNING_DOMAIN: &str = "QAP-CONTAINER-V1";
+/// Domain-separation label for `.qar` evidentiary chain-of-custody QECP signatures.
+pub const QAR_CUSTODY_SIGNING_DOMAIN: &str = "QAR-CUSTODY-V1";
+
+fn section_kind_wire_tag(kind: QapEntrySectionKind) -> u8 {
+    match kind {
+        QapEntrySectionKind::YamlLdQ42Manifest => 1,
+        QapEntrySectionKind::CborLdBinaryManifest => 2,
+        QapEntrySectionKind::VibeScriptModule => 3,
+        QapEntrySectionKind::Q42OntologyVault => 4,
+        QapEntrySectionKind::Holographic10dV2Asset => 5,
+        QapEntrySectionKind::AetherCompiledModule => 6,
+        QapEntrySectionKind::QecpDetachedSignature => 7,
+        QapEntrySectionKind::EvidentiaryProvenanceLog => 8,
+        QapEntrySectionKind::EnvironmentCompatibilityMatrix => 9,
+    }
+}
+
+/// Builds the canonical signing payload covering the `.qap` flags, manifest, and all non-signature TOC entries.
+pub fn compute_qap_signing_payload(
+    flags: u16,
+    non_sig_entries: &[(&str, QapEntrySectionKind, &[u8])],
+) -> Result<Vec<u8>, String> {
+    let has_manifest = non_sig_entries.iter().any(|(_, kind, _)| {
+        matches!(
+            kind,
+            QapEntrySectionKind::YamlLdQ42Manifest | QapEntrySectionKind::CborLdBinaryManifest
+        )
+    });
+    if !has_manifest {
+        return Err("QAP signing payload requires at least one manifest entry".to_string());
+    }
+    let mut out = Vec::with_capacity(64 + non_sig_entries.len() * 64);
+    out.extend_from_slice(b"QAP-SIGNING-PAYLOAD-V1\0");
+    out.extend_from_slice(&QAP_VERSION.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&(non_sig_entries.len() as u32).to_le_bytes());
+    for (path, kind, payload) in non_sig_entries {
+        out.extend_from_slice(&(path.len() as u32).to_le_bytes());
+        out.extend_from_slice(path.as_bytes());
+        out.push(section_kind_wire_tag(*kind));
+        out.extend_from_slice(&(payload.len() as u64).to_le_bytes());
+        out.extend_from_slice(&compute_entry_digest32(payload));
+    }
+    Ok(out)
+}
 
 /// Metadata for a single 64-byte page-aligned entry inside a `.qap` container.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -418,6 +485,32 @@ impl QapContainerWriter {
         bytes: Vec<u8>,
     ) {
         self.pending_entries.push((path.into(), section_kind, bytes));
+    }
+
+    /// Computes SHA-256 digests over the manifest and all non-signature entries, signs with `keypair`,
+    /// embeds the `QecpSignatureEnvelope` in `signatures/qecp.sig`, and seals the `.qap` container.
+    pub fn sign_and_seal(
+        &mut self,
+        keypair: &QecpKeypair,
+        signer_did: &str,
+    ) -> Result<Vec<u8>, String> {
+        self.pending_entries.retain(|(p, k, _)| {
+            p != "signatures/qecp.sig" && *k != QapEntrySectionKind::QecpDetachedSignature
+        });
+        self.flags |= QAP_FLAG_SIGNED_QECP;
+        let refs: Vec<(&str, QapEntrySectionKind, &[u8])> = self
+            .pending_entries
+            .iter()
+            .map(|(p, k, b)| (p.as_str(), *k, b.as_slice()))
+            .collect();
+        let signing_payload = compute_qap_signing_payload(self.flags, &refs)?;
+        let envelope = keypair.sign(QAP_SIGNING_DOMAIN, signer_did, &signing_payload)?;
+        self.add_entry(
+            "signatures/qecp.sig",
+            QapEntrySectionKind::QecpDetachedSignature,
+            envelope.to_cbor_ld_bytes(),
+        );
+        Ok(self.seal())
     }
 
     /// Seals all added entries into a 64-byte page-aligned `.qap` byte vector.
@@ -557,13 +650,17 @@ impl<'a> QapContainerReader<'a> {
             }
         }
 
-        Ok(Self {
+        let reader = Self {
             raw,
             version,
             flags,
             crc32c: expected_crc,
             entries,
-        })
+        };
+        if (flags & QAP_FLAG_SIGNED_QECP) != 0 {
+            reader.verify_qecp_signature()?;
+        }
+        Ok(reader)
     }
 
     pub fn entry_slice(&self, path: &str) -> Option<&'a [u8]> {
@@ -572,6 +669,66 @@ impl<'a> QapContainerReader<'a> {
             let end = start + e.length as usize;
             &self.raw[start..end]
         })
+    }
+
+    fn collect_signing_payload(&self) -> Result<(Vec<u8>, &'a [u8]), String> {
+        let sig_entries: Vec<&QapTocEntry> = self
+            .entries
+            .iter()
+            .filter(|e| {
+                e.path == "signatures/qecp.sig"
+                    || e.section_kind == QapEntrySectionKind::QecpDetachedSignature
+            })
+            .collect();
+        if sig_entries.len() != 1 {
+            return Err(format!(
+                "QAP container with QAP_FLAG_SIGNED_QECP must have exactly 1 signatures/qecp.sig entry (found {})",
+                sig_entries.len()
+            ));
+        }
+        let sig_entry = sig_entries[0];
+        if sig_entry.path != "signatures/qecp.sig"
+            || sig_entry.section_kind != QapEntrySectionKind::QecpDetachedSignature
+        {
+            return Err("Invalid detached signature path or section kind in QAP TOC".to_string());
+        }
+        let sig_slice = &self.raw[sig_entry.offset as usize..(sig_entry.offset + sig_entry.length) as usize];
+
+        let mut non_sig = Vec::with_capacity(self.entries.len().saturating_sub(1));
+        for e in &self.entries {
+            if e.path == "signatures/qecp.sig" {
+                continue;
+            }
+            let slice = &self.raw[e.offset as usize..(e.offset + e.length) as usize];
+            non_sig.push((e.path.as_str(), e.section_kind, slice));
+        }
+        let signing_payload = compute_qap_signing_payload(self.flags, &non_sig)?;
+        Ok((signing_payload, sig_slice))
+    }
+
+    /// Extracts and cryptographically verifies `signatures/qecp.sig` over the manifest and all non-signature TOC entries.
+    pub fn verify_qecp_signature(&self) -> Result<QecpSignatureEnvelope, String> {
+        if (self.flags & QAP_FLAG_SIGNED_QECP) == 0 {
+            return Err("QAP container does not carry QAP_FLAG_SIGNED_QECP".to_string());
+        }
+        let (signing_payload, sig_slice) = self.collect_signing_payload()?;
+        let envelope = QecpSignatureEnvelope::from_bytes(sig_slice)?;
+        envelope.verify(QAP_SIGNING_DOMAIN, &signing_payload)?;
+        Ok(envelope)
+    }
+
+    /// Cryptographically verifies `signatures/qecp.sig` against a pinned trusted `QecpPublicKey`.
+    pub fn verify_qecp_with_trusted_key(
+        &self,
+        trusted_pk: &QecpPublicKey,
+    ) -> Result<QecpSignatureEnvelope, String> {
+        if (self.flags & QAP_FLAG_SIGNED_QECP) == 0 {
+            return Err("QAP container does not carry QAP_FLAG_SIGNED_QECP".to_string());
+        }
+        let (signing_payload, sig_slice) = self.collect_signing_payload()?;
+        let envelope = QecpSignatureEnvelope::from_bytes(sig_slice)?;
+        envelope.verify_with_trusted_key(QAP_SIGNING_DOMAIN, &signing_payload, trusted_pk)?;
+        Ok(envelope)
     }
 }
 
@@ -628,6 +785,7 @@ pub struct QarVersionEntry {
     pub custodian_natural_person_did: String,
     pub governing_agreement_id: Option<String>,
     pub statutory_preservation_basis: String,
+    pub custodian_qecp_public_key_hex: String,
     pub qecp_custody_signature_hex: String,
 }
 
@@ -654,6 +812,7 @@ pub struct QarRecalledVersionCertificate {
     pub payload_digest_verified: bool,
     pub cumulative_chain_verified: bool,
     pub timestamps_chronology_verified: bool,
+    pub qecp_signature_verified: bool,
     pub evidence_act_compliance_note: String,
 }
 
@@ -698,6 +857,7 @@ struct PendingQarVersion {
 /// Builder & Runtime Pruner for `.qar` (`QAR\0` v1) cold evidentiary archive containers.
 pub struct QarContainerWriter {
     pub container_id: String,
+    signing_keypair: QecpKeypair,
     pending: Vec<PendingQarVersion>,
     pub runtime_lineage_stubs: Vec<RuntimeArchivedLineageStub>,
     pub runtime_tombstone_quins: Vec<NQuin48>,
@@ -706,13 +866,24 @@ pub struct QarContainerWriter {
 
 impl QarContainerWriter {
     pub fn new(container_id: impl Into<String>) -> Self {
+        let keypair = QecpKeypair::from_env_or_generate()
+            .expect("OS CSPRNG or QAPC signing key available for QAR custodian keypair");
+        Self::with_keypair(container_id, keypair)
+    }
+
+    pub fn with_keypair(container_id: impl Into<String>, signing_keypair: QecpKeypair) -> Self {
         Self {
             container_id: container_id.into(),
+            signing_keypair,
             pending: Vec::new(),
             runtime_lineage_stubs: Vec::new(),
             runtime_tombstone_quins: Vec::new(),
             runtime_payload_bytes_freed: 0,
         }
+    }
+
+    pub fn custodian_public_key(&self) -> &QecpPublicKey {
+        self.signing_keypair.public_key()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -738,7 +909,10 @@ impl QarContainerWriter {
         let bytes_len = payload_bytes.len() as u64;
         let payload_digest_hex = hex_encode(&compute_entry_digest32(&payload_bytes));
 
-        let prev_chain = self.runtime_lineage_stubs.last().map(|s| s.cumulative_custody_chain_hash_hex.as_str());
+        let prev_chain = self
+            .runtime_lineage_stubs
+            .last()
+            .map(|s| s.cumulative_custody_chain_hash_hex.as_str());
         let chain_hash = compute_cumulative_custody_chain_hash(
             prev_chain,
             &uri,
@@ -760,7 +934,10 @@ impl QarContainerWriter {
             logical_artifact_uri: uri.clone(),
             active_head_version_sequence: version_sequence + 1,
             archived_version_sequence: version_sequence,
-            cold_qar_container_uri: format!("{}/{}.qar", QAR_COLD_STORAGE_VAULT_URI, self.container_id),
+            cold_qar_container_uri: format!(
+                "{}/{}.qar",
+                QAR_COLD_STORAGE_VAULT_URI, self.container_id
+            ),
             archive_entry_id: entry_id.clone(),
             archived_payload_digest_hex: payload_digest_hex,
             cumulative_custody_chain_hash_hex: chain_hash,
@@ -791,10 +968,11 @@ impl QarContainerWriter {
         Ok(stub)
     }
 
-    pub fn seal_cold_qar_bytes(&self) -> Vec<u8> {
+    pub fn try_seal_cold_qar_bytes(&self) -> Result<Vec<u8>, String> {
         let mut buf = vec![0u8; QAP_HEADER_LEN];
         let mut toc = Vec::with_capacity(self.pending.len());
         let mut prev_chain_hash: Option<String> = None;
+        let custodian_pk_hex = self.signing_keypair.public_key().to_hex();
 
         for item in &self.pending {
             let rem = buf.len() % QAP_ENTRY_ALIGN;
@@ -812,6 +990,11 @@ impl QarContainerWriter {
                 &item.timestamps,
                 &item.custodian_natural_person_did,
             );
+            let sig_envelope = self.signing_keypair.sign(
+                QAR_CUSTODY_SIGNING_DOMAIN,
+                &item.custodian_natural_person_did,
+                chain_hash.as_bytes(),
+            )?;
             prev_chain_hash = Some(chain_hash.clone());
             buf.extend_from_slice(&item.payload_bytes);
 
@@ -826,12 +1009,13 @@ impl QarContainerWriter {
                 length,
                 payload_digest_hex,
                 predecessor_version_digest_hex: item.predecessor_version_digest_hex.clone(),
-                cumulative_custody_chain_hash_hex: chain_hash.clone(),
+                cumulative_custody_chain_hash_hex: chain_hash,
                 timestamps: item.timestamps,
                 custodian_natural_person_did: item.custodian_natural_person_did.clone(),
                 governing_agreement_id: item.governing_agreement_id.clone(),
                 statutory_preservation_basis: item.statutory_preservation_basis.clone(),
-                qecp_custody_signature_hex: format!("ed25519_ml_dsa_87_qar_custody_{}", &chain_hash[..16]),
+                custodian_qecp_public_key_hex: custodian_pk_hex.clone(),
+                qecp_custody_signature_hex: sig_envelope.to_hex(),
             });
         }
 
@@ -840,7 +1024,7 @@ impl QarContainerWriter {
             buf.resize(buf.len() + (QAP_ENTRY_ALIGN - rem), 0);
         }
         let index_offset = buf.len() as u64;
-        let toc_json = serde_json::to_vec(&toc).expect("serializes QarVersionEntry list");
+        let toc_json = serde_json::to_vec(&toc).map_err(|e| e.to_string())?;
         let mut index_bytes = Vec::with_capacity(3 + toc_json.len());
         index_bytes.extend_from_slice(&CBOR_LD_TAG);
         index_bytes.extend_from_slice(&toc_json);
@@ -862,7 +1046,7 @@ impl QarContainerWriter {
         let entry_count = toc.len() as u32;
         buf[0..4].copy_from_slice(&QAR_MAGIC);
         buf[4..6].copy_from_slice(&QAR_VERSION.to_le_bytes());
-        buf[6..8].copy_from_slice(&1u16.to_le_bytes());
+        buf[6..8].copy_from_slice(&QAP_FLAG_SIGNED_QECP.to_le_bytes());
         buf[8..12].copy_from_slice(&entry_count.to_le_bytes());
         buf[12..20].copy_from_slice(&index_offset.to_le_bytes());
         buf[20..28].copy_from_slice(&index_length.to_le_bytes());
@@ -871,8 +1055,42 @@ impl QarContainerWriter {
 
         let crc = compute_crc32c(&buf[QAP_HEADER_LEN..]);
         buf[36..40].copy_from_slice(&crc.to_le_bytes());
-        buf
+        Ok(buf)
     }
+
+    pub fn seal_cold_qar_bytes(&self) -> Vec<u8> {
+        self.try_seal_cold_qar_bytes()
+            .expect("seals QECP-signed .qar cold archive")
+    }
+}
+
+fn verify_qar_entry_qecp(
+    entry: &QarVersionEntry,
+    trusted_pk_override: Option<&QecpPublicKey>,
+) -> Result<(), String> {
+    let embedded_pk = QecpPublicKey::from_hex(&entry.custodian_qecp_public_key_hex)
+        .map_err(|e| format!("QAR entry '{}' invalid custodian public key: {e}", entry.archive_entry_id))?;
+    if let Some(expected_pk) = trusted_pk_override {
+        if &embedded_pk != expected_pk {
+            return Err(format!(
+                "QAR entry '{}' custodian public key does not match pinned trusted key",
+                entry.archive_entry_id
+            ));
+        }
+    }
+    let sig_env = QecpSignatureEnvelope::from_hex(&entry.qecp_custody_signature_hex)
+        .map_err(|e| format!("QAR entry '{}' invalid QECP signature hex: {e}", entry.archive_entry_id))?;
+    if sig_env.signer_did != entry.custodian_natural_person_did {
+        return Err(format!(
+            "QAR entry '{}' signer_did mismatch: sig='{}', entry='{}'",
+            entry.archive_entry_id, sig_env.signer_did, entry.custodian_natural_person_did
+        ));
+    }
+    sig_env.verify_with_trusted_key(
+        QAR_CUSTODY_SIGNING_DOMAIN,
+        entry.cumulative_custody_chain_hash_hex.as_bytes(),
+        &embedded_pk,
+    )
 }
 
 /// Zero-copy reader and *Evidence Act* Chain-of-Custody verifier for `.qar` cold archives.
@@ -907,6 +1125,9 @@ impl<'a> QarContainerReader<'a> {
         if actual_crc != expected_crc {
             return Err("QAR CRC32C integrity failure".into());
         }
+        if index_offset + index_length > raw.len() || index_length < 3 {
+            return Err("QAR index out of bounds".into());
+        }
         let index_slice = &raw[index_offset..index_offset + index_length];
         if index_slice[0..3] != CBOR_LD_TAG {
             return Err("QAR index missing W3C CBOR-LD tag (0xD9 0x05 0x01)".into());
@@ -927,7 +1148,10 @@ impl<'a> QarContainerReader<'a> {
             }
             entry.timestamps.validate_chronology()?;
             let start = entry.offset as usize;
-            let end = start + entry.length as usize;
+            let end = start.checked_add(entry.length as usize).ok_or("QAR entry overflow")?;
+            if end > index_offset {
+                return Err(format!("QAR entry '{}' overlaps index", entry.archive_entry_id));
+            }
             let actual_digest = hex_encode(&compute_entry_digest32(&raw[start..end]));
             if actual_digest != entry.payload_digest_hex {
                 return Err(format!(
@@ -949,6 +1173,7 @@ impl<'a> QarContainerReader<'a> {
                     entry.archive_entry_id
                 ));
             }
+            verify_qar_entry_qecp(entry, None)?;
             prev_chain = Some(expected_chain);
         }
 
@@ -959,9 +1184,17 @@ impl<'a> QarContainerReader<'a> {
         })
     }
 
-    pub fn recall_historical_version(
+    pub fn recall_version(
         &self,
         archive_entry_id: &str,
+    ) -> Result<QarRecalledVersionCertificate, String> {
+        self.recall_version_with_trusted_key(archive_entry_id, None)
+    }
+
+    pub fn recall_version_with_trusted_key(
+        &self,
+        archive_entry_id: &str,
+        trusted_pk: Option<&QecpPublicKey>,
     ) -> Result<QarRecalledVersionCertificate, String> {
         let entry = self
             .entries
@@ -969,17 +1202,26 @@ impl<'a> QarContainerReader<'a> {
             .find(|e| e.archive_entry_id == archive_entry_id)
             .ok_or_else(|| format!("Archive entry '{archive_entry_id}' not found"))?;
         let start = entry.offset as usize;
-        let end = start + entry.length as usize;
-        let slice = &self.raw[start..end];
-        let digest_ok = hex_encode(&compute_entry_digest32(slice)) == entry.payload_digest_hex;
-        let chrono_ok = entry.timestamps.validate_chronology().is_ok();
+        let end = start.checked_add(entry.length as usize).ok_or("QAR entry overflow")?;
+        let slice = self
+            .raw
+            .get(start..end)
+            .ok_or_else(|| format!("QAR entry '{archive_entry_id}' slice out of bounds"))?;
+        if hex_encode(&compute_entry_digest32(slice)) != entry.payload_digest_hex {
+            return Err(format!(
+                "QAR recall failed: payload SHA-256 mismatch for '{archive_entry_id}'"
+            ));
+        }
+        entry.timestamps.validate_chronology()?;
+        verify_qar_entry_qecp(entry, trusted_pk)?;
 
         Ok(QarRecalledVersionCertificate {
             archive_entry: entry.clone(),
             recalled_payload_bytes: slice.to_vec(),
-            payload_digest_verified: digest_ok,
+            payload_digest_verified: true,
             cumulative_chain_verified: true,
-            timestamps_chronology_verified: chrono_ok,
+            timestamps_chronology_verified: true,
+            qecp_signature_verified: true,
             evidence_act_compliance_note: format!(
                 "Verified under {} — Original Created: {}, Original Modified: {}, Sanctuary Ingested: {}, Archived: {} (Custodian: {})",
                 entry.statutory_preservation_basis,
@@ -991,11 +1233,79 @@ impl<'a> QarContainerReader<'a> {
             ),
         })
     }
+
+    pub fn recall_historical_version(
+        &self,
+        archive_entry_id: &str,
+    ) -> Result<QarRecalledVersionCertificate, String> {
+        self.recall_version(archive_entry_id)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_and_hybrid_qecp_ed25519_mldsa87_mldsa65_reject_single_bit_tamper() {
+        // FIPS 180-4 SHA-256 standard vector ("abc")
+        assert_eq!(
+            hex_encode(&compute_entry_digest32(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let kp87 = QecpKeypair::from_seed_pair([0x11; 32], [0x22; 32]).unwrap();
+        assert_eq!(kp87.public_key().ed25519_public_key.len(), ED25519_PK_LEN);
+        assert_eq!(kp87.public_key().mldsa_public_key.len(), ML_DSA_87_PK_LEN);
+
+        let env87 = kp87
+            .sign_deterministic(
+                "TEST-DOMAIN",
+                "did:q42:person:timothy-holborn",
+                b"human-rights-protected-payload",
+            )
+            .unwrap();
+        assert_eq!(env87.ed25519_signature.len(), ED25519_SIG_LEN);
+        assert_eq!(env87.mldsa_signature.len(), ML_DSA_87_SIG_LEN);
+        env87
+            .verify("TEST-DOMAIN", b"human-rights-protected-payload")
+            .unwrap();
+
+        // 1-bit flip in Ed25519 signature MUST fail even though ML-DSA-87 signature is valid
+        let mut bad_ed = env87.clone();
+        bad_ed.ed25519_signature[0] ^= 0x01;
+        assert!(bad_ed
+            .verify("TEST-DOMAIN", b"human-rights-protected-payload")
+            .is_err());
+
+        // 1-bit flip in ML-DSA-87 signature MUST fail even though Ed25519 signature is valid
+        let mut bad_ml = env87.clone();
+        bad_ml.mldsa_signature[100] ^= 0x01;
+        assert!(bad_ml
+            .verify("TEST-DOMAIN", b"human-rights-protected-payload")
+            .is_err());
+
+        // Weak small-order Ed25519 identity point ([1, 0, ..., 0]) MUST fail
+        let mut weak_pk = env87.clone();
+        weak_pk.ed25519_public_key = {
+            let mut b = vec![0u8; 32];
+            b[0] = 1;
+            b
+        };
+        assert!(weak_pk
+            .verify("TEST-DOMAIN", b"human-rights-protected-payload")
+            .is_err());
+
+        // Crypto-agility: Ed25519 + ML-DSA-65
+        let kp65 = QecpKeypair::generate_for_algorithm(QecpAlgorithm::Ed25519MlDsa65).unwrap();
+        let env65 = kp65
+            .sign("TEST-65", "did:q42:person:timothy-holborn", b"agility")
+            .unwrap();
+        assert_eq!(env65.mldsa_public_key.len(), ML_DSA_65_PK_LEN);
+        assert_eq!(env65.mldsa_signature.len(), ML_DSA_65_SIG_LEN);
+        env65.verify("TEST-65", b"agility").unwrap();
+        assert!(env65.verify("WRONG-DOMAIN", b"agility").is_err());
+    }
 
     #[test]
     fn qap_and_qar_page_aligned_containers_roundtrip_and_detect_tampering() {
@@ -1034,18 +1344,61 @@ multi_scale_layers:
             QapEntrySectionKind::CborLdBinaryManifest,
             desc.to_cbor_ld_bytes(),
         );
-        let qap_bytes = writer.seal();
+
+        // Unsigned container claiming QAP_FLAG_SIGNED_QECP MUST fail closed!
+        let unsigned_claiming_signed = writer.seal();
+        assert!(QapContainerReader::parse(&unsigned_claiming_signed).is_err());
+
+        let kp = QecpKeypair::generate().unwrap();
+        let qap_bytes = writer
+            .sign_and_seal(&kp, "did:q42:person:timothy-holborn")
+            .unwrap();
         assert_eq!(qap_bytes.len() % QAP_ENTRY_ALIGN, 0);
 
         let reader = QapContainerReader::parse(&qap_bytes).unwrap();
-        assert_eq!(reader.entries.len(), 2);
+        assert_eq!(reader.entries.len(), 3);
+        reader.verify_qecp_with_trusted_key(kp.public_key()).unwrap();
 
-        let mut tampered = qap_bytes.clone();
-        tampered[70] ^= 0xFF;
-        assert!(QapContainerReader::parse(&tampered).is_err());
+        let other_kp = QecpKeypair::generate().unwrap();
+        assert!(reader
+            .verify_qecp_with_trusted_key(other_kp.public_key())
+            .is_err());
 
-        // Verify .qar cold archiver
-        let mut qar_writer = QarContainerWriter::new("test-archive");
+        // Flip 1 bit in signature entry AND recompute TOC SHA-256 + container CRC32C -> QECP verify MUST reject!
+        let sig_entry = reader
+            .entries
+            .iter()
+            .find(|e| e.path == "signatures/qecp.sig")
+            .unwrap()
+            .clone();
+        let mut forged_sig_bytes =
+            qap_bytes[sig_entry.offset as usize..(sig_entry.offset + sig_entry.length) as usize]
+                .to_vec();
+        let last_idx = forged_sig_bytes.len() - 1;
+        forged_sig_bytes[last_idx] ^= 0x01;
+        let mut forged_writer = QapContainerWriter::new(reader.flags);
+        forged_writer.add_entry(
+            "manifest/qap.q42.yaml",
+            QapEntrySectionKind::YamlLdQ42Manifest,
+            yaml.as_bytes().to_vec(),
+        );
+        forged_writer.add_entry(
+            "manifest/qap_manifest.cborld",
+            QapEntrySectionKind::CborLdBinaryManifest,
+            desc.to_cbor_ld_bytes(),
+        );
+        forged_writer.add_entry(
+            "signatures/qecp.sig",
+            QapEntrySectionKind::QecpDetachedSignature,
+            forged_sig_bytes,
+        );
+        let forged_qap = forged_writer.seal();
+        assert!(QapContainerReader::parse(&forged_qap).is_err());
+
+        // Verify .qar cold archiver with real QECP signatures
+        let qar_kp = QecpKeypair::generate().unwrap();
+        let qar_pk = qar_kp.public_key().clone();
+        let mut qar_writer = QarContainerWriter::with_keypair("test-archive", qar_kp);
         let ts = PreservedEvidentiaryTimestamps {
             original_created_at_unix: 1_750_000_000,
             original_modified_at_unix: 1_750_001_000,
@@ -1071,7 +1424,12 @@ multi_scale_layers:
         assert!(stub.tombstone_quin.verify_parity());
         let qar_bytes = qar_writer.seal_cold_qar_bytes();
         let qar_reader = QarContainerReader::parse(&qar_bytes).unwrap();
-        let cert = qar_reader.recall_historical_version("QAR-01").unwrap();
-        assert!(cert.payload_digest_verified);
+        let cert = qar_reader
+            .recall_version_with_trusted_key("QAR-01", Some(&qar_pk))
+            .unwrap();
+        assert!(cert.payload_digest_verified && cert.qecp_signature_verified);
+        assert!(qar_reader
+            .recall_version_with_trusted_key("QAR-01", Some(other_kp.public_key()))
+            .is_err());
     }
 }

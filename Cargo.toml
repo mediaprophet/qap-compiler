@@ -16,10 +16,20 @@ repository = "https://github.com/WebCivics/qap-compiler"
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2 = "0.10"
+ed25519-dalek = "2.2"
+fips204 = { version = "0.4", default-features = false, features = ["ml-dsa-87", "ml-dsa-65", "default-rng"] }
+rand_core = { version = "0.6.4", features = ["getrandom"] }
 qap-format-core = { path = "crates/qap-format-core" }
 qap-compiler-engine = { path = "crates/qap-compiler-engine" }
 
 # Canonical Webizen Debian native Cargo profiles (PLAN-WEBIZEN-DEBIAN-NATIVE-PROFILES-2026-11-26).
+[profile.dev.package.fips204]
+opt-level = 2
+
+[profile.dev.package.curve25519-dalek]
+opt-level = 2
+
 [profile.webizen-host]
 inherits = "release"
 opt-level = 3

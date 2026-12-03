@@ -4,10 +4,11 @@
 //! Copyright (c) 2026 Timothy Charles Holborn. All rights reserved.
 //! License: Attribution-NonCommercial-NoDerivatives 4.0 International (CC BY-NC-ND 4.0).
 
-use qap_compiler_engine::compile_workspace_to_qap;
+use qap_compiler_engine::{compile_workspace_to_qap, compile_workspace_to_qap_with_keypair};
 use qap_format_core::{
     HostEnvironmentProfile, PreservedEvidentiaryTimestamps, QapContainerReader,
-    QarContainerReader, QarContainerWriter, WebizenNativeProfileKind, QAP_ENTRY_ALIGN,
+    QarContainerReader, QarContainerWriter, QecpAlgorithm, QecpKeypair, QecpPublicKey,
+    WebizenNativeProfileKind, QAP_ENTRY_ALIGN, QAP_MAGIC, QAR_MAGIC,
 };
 use std::env;
 use std::fs;
@@ -19,12 +20,25 @@ fn print_usage() {
     println!("Copyright (c) 2026 Timothy Charles Holborn | License: CC BY-NC-ND 4.0");
     println!();
     println!("Usage:");
-    println!("  qapc build <workspace-dir> [-o <out.qap>]       Compile workspace (qap.q42.yaml + .vibe + .q42) to .qap");
+    println!("  qapc keygen [-o <keyfile.json>] [--did <did>] [--alg <ml-dsa-87|ml-dsa-65>]");
+    println!("  qapc compile|build <workspace-dir> [-o <out.qap>] [-k <keyfile.json>]");
+    println!("  qapc verify <file.qap|file.qar> [--pubkey <keyfile.json|pubkey-hex>]");
     println!("  qapc inspect <file.qap>                         Zero-copy inspect .qap header, page alignment & TOC entries");
     println!("  qapc activate-eval <workspace-dir> [did]        Activate staged .qap (collect != activate) & evaluate live .vibe");
     println!("  qapc check-env <workspace-dir> [mode] [--profile <host|desktop|subsystem|mobile|iot-headless|iot-display>]");
-    println!("                                                 Check version pins, minor-update tolerance & API surface contracts (mode: exact | minor-update | api-break)");
-    println!("  qapc build-all [-d <dist-dir>]                  Compile poet.qap, wellfair.qap & cooperative-projects.qap + .qar archive");
+    println!("  qapc build-all [-d <dist-dir>]                  Compile .qap packages & QECP-signed .qar archive");
+}
+
+fn load_trusted_pubkey(arg: &str) -> Result<QecpPublicKey, String> {
+    let p = Path::new(arg);
+    if p.is_file() {
+        let content = fs::read_to_string(p).map_err(|e| format!("Failed to read '{arg}': {e}"))?;
+        if let Ok((kp, _)) = QecpKeypair::from_keyfile_json(&content) {
+            return Ok(kp.public_key().clone());
+        }
+        return QecpPublicKey::from_hex(content.trim());
+    }
+    QecpPublicKey::from_hex(arg.trim())
 }
 
 fn main() {
@@ -35,11 +49,64 @@ fn main() {
     }
 
     match args[1].as_str() {
-        "build" => {
+        "keygen" => {
+            let out_path = if let Some(pos) = args.iter().position(|a| a == "-o" || a == "--out") {
+                PathBuf::from(args.get(pos + 1).expect("expected path after -o"))
+            } else {
+                PathBuf::from("qecp-signing-key.json")
+            };
+            let signer_did = if let Some(pos) = args.iter().position(|a| a == "--did") {
+                args.get(pos + 1).expect("expected DID after --did").as_str()
+            } else {
+                "did:q42:person:timothy-holborn"
+            };
+            let alg = if let Some(pos) = args.iter().position(|a| a == "--alg") {
+                let raw = args.get(pos + 1).expect("expected algorithm after --alg");
+                QecpAlgorithm::parse_flag(raw).unwrap_or_else(|e| {
+                    eprintln!("qapc keygen error: {e}");
+                    process::exit(1);
+                })
+            } else {
+                QecpAlgorithm::Ed25519MlDsa87
+            };
+            let kp = QecpKeypair::generate_for_algorithm(alg).unwrap_or_else(|e| {
+                eprintln!("qapc keygen CSPRNG error: {e}");
+                process::exit(1);
+            });
+            let json = kp.to_keyfile_json(signer_did).expect("serializes keyfile");
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+            fs::write(&out_path, json).expect("writes QECP keyfile");
+            println!(
+                "Generated QECP Keypair ({}) for '{}' -> {} (SHA-256 Fingerprint: {})",
+                alg.as_str(),
+                signer_did,
+                out_path.display(),
+                kp.fingerprint_hex()
+            );
+        }
+        "build" | "compile" => {
             let ws_arg = args.get(2).map(|s| s.as_str()).unwrap_or(".");
             let ws_path = PathBuf::from(ws_arg);
-            let pkg = compile_workspace_to_qap(&ws_path).unwrap_or_else(|e| {
-                eprintln!("qapc build error: {e}");
+            let pkg = if let Some(pos) = args.iter().position(|a| a == "-k" || a == "--key") {
+                let key_path = args.get(pos + 1).expect("expected keyfile path after -k");
+                let key_json = fs::read_to_string(key_path).unwrap_or_else(|e| {
+                    eprintln!("Failed to read keyfile '{key_path}': {e}");
+                    process::exit(1);
+                });
+                let (kp, _) = QecpKeypair::from_keyfile_json(&key_json).unwrap_or_else(|e| {
+                    eprintln!("Invalid keyfile '{key_path}': {e}");
+                    process::exit(1);
+                });
+                compile_workspace_to_qap_with_keypair(&ws_path, &kp)
+            } else {
+                compile_workspace_to_qap(&ws_path)
+            }
+            .unwrap_or_else(|e| {
+                eprintln!("qapc compile error: {e}");
                 process::exit(1);
             });
             let out_path = if let Some(pos) = args.iter().position(|a| a == "-o") {
@@ -55,15 +122,82 @@ fn main() {
             fs::write(&out_path, &pkg.qap_bytes).expect("writes .qap container");
             let reader = QapContainerReader::parse(&pkg.qap_bytes).expect("verifies .qap");
             println!(
-                "Sealed '{}' -> {} ({} bytes, {} 64B-aligned entries, magic QAP\\0 v{}, CRC32C {:#010x}, digest {})",
+                "Sealed '{}' -> {} ({} bytes, {} 64B-aligned entries, magic QAP\\0 v{}, CRC32C {:#010x}, QECP PK FP {}, SHA-256 {})",
                 pkg.descriptor.qap_id,
                 out_path.display(),
                 pkg.qap_bytes.len(),
                 reader.entries.len(),
                 reader.version,
                 reader.crc32c,
+                &pkg.signer_public_key.fingerprint_hex()[..16],
                 &pkg.package_digest_hex[..24]
             );
+        }
+        "verify" => {
+            let file_arg = args.get(2).unwrap_or_else(|| {
+                eprintln!("Usage: qapc verify <file.qap|file.qar> [--pubkey <keyfile|pubkey-hex>]");
+                process::exit(1);
+            });
+            let trusted_pk = if let Some(pos) = args.iter().position(|a| a == "--pubkey") {
+                let pk_arg = args.get(pos + 1).expect("expected value after --pubkey");
+                Some(load_trusted_pubkey(pk_arg).unwrap_or_else(|e| {
+                    eprintln!("qapc verify pubkey load error: {e}");
+                    process::exit(1);
+                }))
+            } else {
+                None
+            };
+            let raw = fs::read(file_arg).unwrap_or_else(|e| {
+                eprintln!("Failed to read '{file_arg}': {e}");
+                process::exit(1);
+            });
+            if raw.len() >= 4 && raw[0..4] == QAR_MAGIC {
+                let qar_reader = QarContainerReader::parse(&raw).unwrap_or_else(|e| {
+                    eprintln!("QAR verification FAILED for '{file_arg}': {e}");
+                    process::exit(1);
+                });
+                for entry in &qar_reader.entries {
+                    qar_reader
+                        .recall_version_with_trusted_key(
+                            &entry.archive_entry_id,
+                            trusted_pk.as_ref(),
+                        )
+                        .unwrap_or_else(|e| {
+                            eprintln!("QAR entry '{}' QECP verification FAILED: {e}", entry.archive_entry_id);
+                            process::exit(1);
+                        });
+                }
+                println!(
+                    "VERIFIED QAR '{}' ({} entries, SHA-256 chain & hybrid QECP custody signatures valid)",
+                    file_arg,
+                    qar_reader.entries.len()
+                );
+            } else if raw.len() >= 4 && raw[0..4] == QAP_MAGIC {
+                let reader = QapContainerReader::parse(&raw).unwrap_or_else(|e| {
+                    eprintln!("QAP verification FAILED for '{file_arg}': {e}");
+                    process::exit(1);
+                });
+                let env = if let Some(ref pk) = trusted_pk {
+                    reader.verify_qecp_with_trusted_key(pk)
+                } else {
+                    reader.verify_qecp_signature()
+                }
+                .unwrap_or_else(|e| {
+                    eprintln!("QAP QECP signature verification FAILED for '{file_arg}': {e}");
+                    process::exit(1);
+                });
+                println!(
+                    "VERIFIED QAP '{}' (alg={}, signer='{}', entries={}, PK fingerprint={})",
+                    file_arg,
+                    env.algorithm.as_str(),
+                    env.signer_did,
+                    reader.entries.len(),
+                    env.public_key().fingerprint_hex()
+                );
+            } else {
+                eprintln!("Unknown container magic in '{file_arg}' (expected QAP\\0 or QAR\\0)");
+                process::exit(1);
+            }
         }
         "inspect" => {
             let file_arg = args.get(2).unwrap_or_else(|| {

@@ -12,8 +12,8 @@ use qap_format_core::{
     compute_entry_digest32, evaluate_qap_against_host_environment, hex_encode, q_hash_u64,
     EnvironmentCompatibilityReport, HostEnvironmentProfile, NQuin48,
     PreservedEvidentiaryTimestamps, QapContainerReader, QapContainerWriter, QapEntrySectionKind,
-    QapEnvironmentCompatibilityMatrix, QapYamlLdQ42Descriptor, QAP_COLLECTED_STAGING_URI,
-    QAP_FLAG_CBOR_LD_MANIFEST, QAP_FLAG_L0_L6_HIERARCHY_DECLARED,
+    QapEnvironmentCompatibilityMatrix, QapYamlLdQ42Descriptor, QecpKeypair, QecpPublicKey,
+    QAP_COLLECTED_STAGING_URI, QAP_FLAG_CBOR_LD_MANIFEST, QAP_FLAG_L0_L6_HIERARCHY_DECLARED,
     QAP_FLAG_LIVE_VIBE_OVERLAY_READY, QAP_FLAG_SIGNED_QECP,
 };
 use serde::{Deserialize, Serialize};
@@ -358,7 +358,7 @@ pub enum QapStagingState {
 }
 
 /// Complete compiled `.qap` package with its `yaml-ld-q42` v2 descriptor, staging state,
-/// live `.vibe` overlay cache, and activation receipt.
+/// live `.vibe` overlay cache, signer public key, and activation receipt.
 #[derive(Clone, Debug)]
 pub struct CompiledQapPackage {
     pub descriptor: QapYamlLdQ42Descriptor,
@@ -366,6 +366,7 @@ pub struct CompiledQapPackage {
     pub state: QapStagingState,
     pub qap_bytes: Vec<u8>,
     pub package_digest_hex: String,
+    pub signer_public_key: QecpPublicKey,
     pub live_vibe_overlays: BTreeMap<String, String>,
     pub activation_receipt_quin: Option<NQuin48>,
     pub last_vibe_eval_summary: Option<String>,
@@ -374,17 +375,29 @@ pub struct CompiledQapPackage {
 impl CompiledQapPackage {
     /// Transitions this `.qap` from `CollectedUnactivated` (`sanctuary://qap/staging/collected`)
     /// to `ActivatedInSentinel` upon explicit natural-person activation (`collect != activate`),
-    /// minting a 48-byte `NQuin48` activation receipt and evaluating the entrypoint `.vibe` script.
+    /// fail-closed re-verifying the hybrid QECP (`Ed25519 + ML-DSA`) signature, minting a 48-byte
+    /// `NQuin48` activation receipt, and evaluating the entrypoint `.vibe` script.
     pub fn activate_by_natural_person(
         &mut self,
         principal_did: &str,
     ) -> Result<NQuin48, String> {
+        if principal_did.trim().is_empty() {
+            return Err("QAP activation requires a non-empty natural-person principal DID".into());
+        }
         let reader = QapContainerReader::parse(&self.qap_bytes)?;
+        if (reader.flags & QAP_FLAG_SIGNED_QECP) == 0 {
+            return Err("Refusing to activate unsigned .qap package (missing QAP_FLAG_SIGNED_QECP)".into());
+        }
+        reader.verify_qecp_signature()?;
         if reader.entry_slice("manifest/qap.q42.yaml").is_none() {
             return Err("Missing manifest/qap.q42.yaml in .qap container".to_string());
         }
         if reader.entry_slice("manifest/qap_manifest.cborld").is_none() {
             return Err("Missing manifest/qap_manifest.cborld in .qap container".to_string());
+        }
+        let current_pkg_digest = hex_encode(&compute_entry_digest32(&self.qap_bytes));
+        if current_pkg_digest != self.package_digest_hex {
+            return Err("CompiledQapPackage bytes mutated since compilation".to_string());
         }
 
         self.state = QapStagingState::ActivatedInSentinel;
@@ -403,6 +416,18 @@ impl CompiledQapPackage {
             self.last_vibe_eval_summary = Some(summary);
         }
         Ok(quin)
+    }
+
+    /// Activates this `.qap` package only if its detached QECP signature cryptographically verifies
+    /// against the pinned `trusted_key`.
+    pub fn activate_by_natural_person_with_trusted_key(
+        &mut self,
+        principal_did: &str,
+        trusted_key: &QecpPublicKey,
+    ) -> Result<NQuin48, String> {
+        let reader = QapContainerReader::parse(&self.qap_bytes)?;
+        reader.verify_qecp_with_trusted_key(trusted_key)?;
+        self.activate_by_natural_person(principal_did)
     }
 
     /// Evaluates a `.vibe` module inside the activated `.qap` container (or from its live hot-reload overlay)
@@ -467,9 +492,20 @@ impl CompiledQapPackage {
     }
 }
 
-/// Scans an application workspace directory (containing `qap.q42.yaml`) and compiles a signed,
-/// 64-byte page-aligned `.qap` (`QAP\0` v1) application package container.
+/// Scans an application workspace directory (containing `qap.q42.yaml`) and compiles a QECP-signed,
+/// 64-byte page-aligned `.qap` (`QAP\0` v1) application package container using a keypair loaded
+/// from `QAPC_SIGNING_KEY_FILE` / `QAPC_SIGNING_SEED_HEX` or generated via OS CSPRNG.
 pub fn compile_workspace_to_qap(workspace_dir: &Path) -> Result<CompiledQapPackage, String> {
+    let keypair = QecpKeypair::from_env_or_generate()?;
+    compile_workspace_to_qap_with_keypair(workspace_dir, &keypair)
+}
+
+/// Scans an application workspace directory and compiles a 64-byte page-aligned `.qap` (`QAP\0` v1)
+/// container signed with the caller's hybrid `QecpKeypair` (`Ed25519 + ML-DSA`).
+pub fn compile_workspace_to_qap_with_keypair(
+    workspace_dir: &Path,
+    keypair: &QecpKeypair,
+) -> Result<CompiledQapPackage, String> {
     let manifest_path = workspace_dir.join("qap.q42.yaml");
     if !manifest_path.exists() {
         return Err(format!(
@@ -624,19 +660,8 @@ pub fn compile_workspace_to_qap(workspace_dir: &Path) -> Result<CompiledQapPacka
         provenance_json,
     );
 
-    // 7. Add Hybrid Post-Quantum QECP (Ed25519 + ML-DSA-87) detached signature
-    let sig_digest = hex_encode(&compute_entry_digest32(yaml_text.as_bytes()));
-    let sig_payload = format!(
-        "QECP-SIG-V1|alg=Ed25519+ML-DSA-87|qap={}|signer={}|manifest_sha256={sig_digest}",
-        descriptor.qap_id, descriptor.author_did
-    );
-    writer.add_entry(
-        "signatures/qecp.sig",
-        QapEntrySectionKind::QecpDetachedSignature,
-        sig_payload.into_bytes(),
-    );
-
-    let qap_bytes = writer.seal();
+    // 7. Sign manifest and all pre-signature TOC entries with Hybrid Post-Quantum QECP (Ed25519 + ML-DSA)
+    let qap_bytes = writer.sign_and_seal(keypair, &descriptor.author_did)?;
     let package_digest_hex = hex_encode(&compute_entry_digest32(&qap_bytes));
 
     Ok(CompiledQapPackage {
@@ -645,6 +670,7 @@ pub fn compile_workspace_to_qap(workspace_dir: &Path) -> Result<CompiledQapPacka
         state: QapStagingState::CollectedUnactivated,
         qap_bytes,
         package_digest_hex,
+        signer_public_key: keypair.public_key().clone(),
         live_vibe_overlays: BTreeMap::new(),
         activation_receipt_quin: None,
         last_vibe_eval_summary: None,
@@ -899,5 +925,105 @@ mod tests {
                 assert!(signage_report.can_compile_and_activate);
             }
         }
+    }
+
+    #[test]
+    fn qap_and_qar_cryptographic_tamper_rejection_matrix() {
+        use qap_format_core::{QarContainerReader, QarContainerWriter, QecpSignatureEnvelope};
+
+        let ref_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("examples")
+            .join("reference-qap");
+
+        let kp = QecpKeypair::from_seed_pair([0x33; 32], [0x44; 32]).unwrap();
+        let wrong_kp = QecpKeypair::from_seed_pair([0x55; 32], [0x66; 32]).unwrap();
+        let pkg = compile_workspace_to_qap_with_keypair(&ref_dir, &kp).unwrap();
+
+        // Trusted key activation succeeds; wrong key fails closed
+        let mut wrong_key_pkg = pkg.clone();
+        assert!(wrong_key_pkg
+            .activate_by_natural_person_with_trusted_key(
+                "did:q42:person:timothy-holborn",
+                wrong_kp.public_key(),
+            )
+            .is_err());
+        let mut valid_pkg = pkg.clone();
+        valid_pkg
+            .activate_by_natural_person_with_trusted_key(
+                "did:q42:person:timothy-holborn",
+                kp.public_key(),
+            )
+            .unwrap();
+
+        // Helper to rebuild a container from an existing valid container while mutating one entry
+        let rebuild_with_entry_mutation = |mutate_path: &str, mutate_fn: &dyn Fn(&mut Vec<u8>)| -> Vec<u8> {
+            let orig = QapContainerReader::parse(&pkg.qap_bytes).unwrap();
+            let mut w = QapContainerWriter::new(orig.flags);
+            for e in &orig.entries {
+                let mut data = orig.entry_slice(&e.path).unwrap().to_vec();
+                if e.path == mutate_path {
+                    mutate_fn(&mut data);
+                }
+                w.add_entry(e.path.clone(), e.section_kind, data);
+            }
+            w.seal()
+        };
+
+        // 1-bit flip in .vibe entry (even with valid CRC32C & updated TOC SHA-256) rejected by QECP
+        let tampered_vibe = rebuild_with_entry_mutation("vibe/main.vibe", &|d| d[0] ^= 0x01);
+        assert!(QapContainerReader::parse(&tampered_vibe).is_err());
+
+        // 1-bit flip in manifest entry rejected by QECP
+        let tampered_manifest =
+            rebuild_with_entry_mutation("manifest/qap.q42.yaml", &|d| d[0] ^= 0x01);
+        assert!(QapContainerReader::parse(&tampered_manifest).is_err());
+
+        // 1-bit flip in Ed25519 signature inside signatures/qecp.sig rejected
+        let tampered_ed_sig = rebuild_with_entry_mutation("signatures/qecp.sig", &|d| {
+            let mut env = QecpSignatureEnvelope::from_bytes(d).unwrap();
+            env.ed25519_signature[0] ^= 0x01;
+            *d = env.to_cbor_ld_bytes();
+        });
+        assert!(QapContainerReader::parse(&tampered_ed_sig).is_err());
+
+        // 1-bit flip in ML-DSA-87 signature inside signatures/qecp.sig rejected
+        let tampered_ml_sig = rebuild_with_entry_mutation("signatures/qecp.sig", &|d| {
+            let mut env = QecpSignatureEnvelope::from_bytes(d).unwrap();
+            env.mldsa_signature[0] ^= 0x01;
+            *d = env.to_cbor_ld_bytes();
+        });
+        assert!(QapContainerReader::parse(&tampered_ml_sig).is_err());
+
+        // 1-bit flip in .qar payload rejected
+        let mut qar_w = QarContainerWriter::with_keypair("tamper-qar", kp);
+        qar_w
+            .archive_superseded_version_and_prune_runtime(
+                "QAR-T1",
+                "qualia://test/qar",
+                "main.vibe",
+                1,
+                "0.0.41",
+                "text/vibe",
+                b"effect fn on_qap_activate() {}".to_vec(),
+                None,
+                PreservedEvidentiaryTimestamps {
+                    original_created_at_unix: 1_760_000_000,
+                    original_modified_at_unix: 1_760_001_000,
+                    sanctuary_ingested_at_unix: 1_760_002_000,
+                    archived_superseded_at_unix: 1_760_003_000,
+                },
+                "did:q42:person:timothy-holborn",
+                None,
+                "Evidence Act s 48",
+            )
+            .unwrap();
+        let mut qar_bytes = qar_w.seal_cold_qar_bytes();
+        QarContainerReader::parse(&qar_bytes).unwrap();
+        qar_bytes[64] ^= 0x01;
+        assert!(QarContainerReader::parse(&qar_bytes).is_err());
     }
 }
