@@ -84,6 +84,10 @@ if [ ! -f "$BIN" ]; then
 fi
 
 mkdir -p "$OUT_DIR"
+case "$VERSION" in
+  [0-9]*) ;;
+  *) VERSION="0.0.41~$(printf '%s' "$VERSION" | tr -c 'A-Za-z0-9.+~-' '-')" ;;
+esac
 SAFE_VER="$(printf '%s' "$VERSION" | tr -c 'A-Za-z0-9.+~-' '-')"
 PKG_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/${PKG_NAME}_${SAFE_VER}_${ARCH}.XXXXXX")"
 cleanup() { rm -rf "$PKG_ROOT"; }
