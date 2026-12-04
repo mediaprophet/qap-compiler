@@ -49,6 +49,12 @@ fn main() {
     }
 
     match args[1].as_str() {
+        "help" | "--help" | "-h" => {
+            print_usage();
+        }
+        "version" | "--version" | "-V" => {
+            println!("qapc {} (QAP\\0 v1 / QAR\\0 v1)", env!("CARGO_PKG_VERSION"));
+        }
         "keygen" => {
             let out_path = if let Some(pos) = args.iter().position(|a| a == "-o" || a == "--out") {
                 PathBuf::from(args.get(pos + 1).expect("expected path after -o"))
