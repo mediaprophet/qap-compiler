@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-test-and-generate-qap:
@@ -60,3 +60,28 @@ jobs:
             dist/*.qap
             dist/*.qar
           if-no-files-found: error
+
+      - name: Stage qapc Release Binary (${{ matrix.os }})
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          mkdir -p dist/release
+          if [ -f target/release/qapc.exe ]; then
+            cp target/release/qapc.exe "dist/release/qapc-${{ matrix.os }}.exe"
+          else
+            cp target/release/qapc "dist/release/qapc-${{ matrix.os }}"
+          fi
+          if [ "${{ matrix.os }}" = "ubuntu-latest" ]; then
+            cp dist/*.qap dist/release/
+            cp dist/*.qar dist/release/
+          fi
+
+      - name: Publish qapc & Reference .qap/.qar to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: QAP Compiler (${{ github.ref_name }})
+          files: dist/release/*
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
