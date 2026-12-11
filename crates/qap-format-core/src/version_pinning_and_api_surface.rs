@@ -213,7 +213,7 @@ impl QapEnvironmentCompatibilityMatrix {
                 max_compatible_version: "0.0.9.99".to_string(),
                 abi_or_wire_epoch: "HOLO-0x0306-10D-v2".to_string(),
                 source_rev_or_digest_pin: Some("rev:d4a6af1ad689c826".to_string()),
-                rationale_and_migration_hint: "Requires FIELD_KIND_HOLOGRAPHIC_PHASE_SPACE (0x0306) and Etalon Naga WGSL validation.".to_string(),
+                rationale_and_migration_hint: "Requires FIELD_KIND_HOLOGRAPHIC_PHASE_SPACE (0x0306) and Etalon Prism WGSL validation.".to_string(),
             },
             ComponentVersionPin {
                 component_id: "aether-ui".to_string(),
@@ -344,7 +344,7 @@ pub fn known_capability_surface_contract(capability_id: &str) -> CapabilitySurfa
             "0.0.2",
             vec!["shader_profile"],
             vec!["status"],
-            "Expects Etalon Naga WGSL shader generator.",
+            "Expects Etalon Prism WGSL shader generator.",
         ),
         "SubsystemGuard.verify_ext4_sanctuary_isolation" => CapabilitySurfaceContract::new(
             capability_id,
