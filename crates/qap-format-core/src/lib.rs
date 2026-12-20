@@ -8,9 +8,11 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+pub mod derived_cache_receipt;
 pub mod qecp;
 pub mod qecp_envelope;
 pub mod version_pinning_and_api_surface;
+pub use derived_cache_receipt::*;
 pub use qecp::*;
 pub use qecp_envelope::*;
 pub use version_pinning_and_api_surface::*;
@@ -365,7 +367,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 
 pub fn hex_decode(hex_str: &str) -> Result<Vec<u8>, String> {
     let trimmed = hex_str.trim();
-    if trimmed.len() % 2 != 0 {
+    if !trimmed.len().is_multiple_of(2) {
         return Err(format!(
             "Hex string has odd length ({})",
             trimmed.len()
@@ -630,7 +632,7 @@ impl<'a> QapContainerReader<'a> {
         }
 
         for entry in &entries {
-            if (entry.offset as usize) % QAP_ENTRY_ALIGN != 0 {
+            if !(entry.offset as usize).is_multiple_of(QAP_ENTRY_ALIGN) {
                 return Err(format!(
                     "Entry '{}' offset {} is not 64-byte page-aligned",
                     entry.path, entry.offset
@@ -1140,7 +1142,7 @@ impl<'a> QarContainerReader<'a> {
 
         let mut prev_chain: Option<String> = None;
         for entry in &entries {
-            if (entry.offset as usize) % QAP_ENTRY_ALIGN != 0 {
+            if !(entry.offset as usize).is_multiple_of(QAP_ENTRY_ALIGN) {
                 return Err(format!(
                     "QAR entry '{}' offset {} is not 64-byte page-aligned",
                     entry.archive_entry_id, entry.offset
