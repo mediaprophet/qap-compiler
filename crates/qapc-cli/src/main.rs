@@ -4,7 +4,10 @@
 //! Copyright (c) 2026 Timothy Charles Holborn. All rights reserved.
 //! License: Attribution-NonCommercial-NoDerivatives 4.0 International (CC BY-NC-ND 4.0).
 
-use qap_compiler_engine::{compile_workspace_to_qap, compile_workspace_to_qap_with_keypair};
+use qap_compiler_engine::{
+    compile_workspace_to_qap, compile_workspace_to_qap_with_keypair,
+    verify_derived_cache_receipt_file,
+};
 use qap_format_core::{
     HostEnvironmentProfile, PreservedEvidentiaryTimestamps, QapContainerReader,
     QarContainerReader, QarContainerWriter, QecpAlgorithm, QecpKeypair, QecpPublicKey,
@@ -23,6 +26,7 @@ fn print_usage() {
     println!("  qapc keygen [-o <keyfile.json>] [--did <did>] [--alg <ml-dsa-87|ml-dsa-65>]");
     println!("  qapc compile|build <workspace-dir> [-o <out.qap>] [-k <keyfile.json>]");
     println!("  qapc verify <file.qap|file.qar> [--pubkey <keyfile.json|pubkey-hex>]");
+    println!("  qapc verify-derived-receipt <receipt.json> --master <source.hmc> --artifact <derived-file> [--pubkey <keyfile.json|pubkey-hex>]");
     println!("  qapc inspect <file.qap>                         Zero-copy inspect .qap header, page alignment & TOC entries");
     println!("  qapc activate-eval <workspace-dir> [did]        Activate staged .qap (collect != activate) & evaluate live .vibe");
     println!("  qapc check-env <workspace-dir> [mode] [--profile <host|desktop|subsystem|mobile|iot-headless|iot-display>]");
@@ -205,6 +209,53 @@ fn main() {
                 process::exit(1);
             }
         }
+        "verify-derived-receipt" => {
+            let receipt_arg = args.get(2).unwrap_or_else(|| {
+                eprintln!("Usage: qapc verify-derived-receipt <receipt.json> --master <source.hmc> --artifact <derived-file> [--pubkey <keyfile|pubkey-hex>]");
+                process::exit(1);
+            });
+            let flag_value = |flag: &str| -> Option<&str> {
+                args.iter()
+                    .position(|a| a == flag)
+                    .and_then(|pos| args.get(pos + 1))
+                    .map(|s| s.as_str())
+            };
+            let master_arg = flag_value("--master").unwrap_or_else(|| {
+                eprintln!("qapc verify-derived-receipt error: missing --master <source.hmc>");
+                process::exit(1);
+            });
+            let artifact_arg = flag_value("--artifact").unwrap_or_else(|| {
+                eprintln!("qapc verify-derived-receipt error: missing --artifact <derived-file>");
+                process::exit(1);
+            });
+            let trusted_pk = flag_value("--pubkey").map(|pk_arg| {
+                load_trusted_pubkey(pk_arg).unwrap_or_else(|e| {
+                    eprintln!("qapc verify-derived-receipt pubkey load error: {e}");
+                    process::exit(1);
+                })
+            });
+            let receipt = verify_derived_cache_receipt_file(
+                Path::new(master_arg),
+                Path::new(artifact_arg),
+                Path::new(receipt_arg),
+                trusted_pk.as_ref(),
+            )
+            .unwrap_or_else(|e| {
+                eprintln!("DERIVED RECEIPT verification FAILED for '{receipt_arg}': {e}");
+                process::exit(1);
+            });
+            println!(
+                "VERIFIED DERIVED RECEIPT '{}' (alg={}, signer='{}', tier={:?}->{:?}, maturity={:?}, odrl={}, PK fingerprint={})",
+                receipt_arg,
+                receipt.qecp_signature.algorithm.as_str(),
+                receipt.qecp_signature.signer_did,
+                receipt.claim.requester_tier,
+                receipt.claim.target_tier,
+                receipt.claim.maturity.maturity_tier,
+                receipt.claim.odrl_policy.policy_id,
+                receipt.qecp_signature.public_key().fingerprint_hex()
+            );
+        }
         "inspect" => {
             let file_arg = args.get(2).unwrap_or_else(|| {
                 eprintln!("Usage: qapc inspect <file.qap>");
@@ -224,7 +275,7 @@ fn main() {
                 reader.version,
                 reader.flags,
                 raw.len(),
-                raw.len() % QAP_ENTRY_ALIGN == 0,
+                raw.len().is_multiple_of(QAP_ENTRY_ALIGN),
                 reader.crc32c
             );
             for (idx, entry) in reader.entries.iter().enumerate() {

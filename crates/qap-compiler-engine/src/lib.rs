@@ -21,6 +21,12 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+pub mod derived_cache;
+pub use derived_cache::{
+    hash_file_sha256, seal_derived_cache_receipt, verify_derived_cache_receipt_file,
+    DerivedCacheSealRequest,
+};
+
 // ============================================================================
 // 1. STANDALONE VIBESCRIPT PARSER, E300 CAPABILITY CHECKER & EVALUATOR
 // ============================================================================

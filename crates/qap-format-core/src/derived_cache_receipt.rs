@@ -126,7 +126,7 @@ impl PcPaydownOdrlPolicy {
     }
 
     pub fn validate(&self) -> Result<(), DerivedCacheReceiptError> {
-        if self.policy_id.trim() != PC_PAYDOWN_POLICY_ID
+        if self.policy_id != PC_PAYDOWN_POLICY_ID
             || !self.free_for_natural_persons
             || !self.perpetual_fees_prohibited
         {
@@ -205,7 +205,7 @@ impl DerivedCacheProvenanceClaim {
 
     /// Canonical length-delimited binary encoding signed under QECP (`Ed25519 + ML-DSA-87`).
     pub fn canonical_signing_bytes(&self) -> Vec<u8> {
-        let pid = self.odrl_policy.policy_id.trim().as_bytes();
+        let pid = self.odrl_policy.policy_id.as_bytes();
         let mut out = Vec::with_capacity(128 + pid.len());
         out.extend_from_slice(CANONICAL_CLAIM_PREFIX);
         out.extend_from_slice(&self.schema_version.to_le_bytes());
@@ -438,5 +438,6 @@ mod tests {
         assert_err(|c| c.odrl_policy.free_for_natural_persons = false, DerivedCacheReceiptError::InvalidPcPaydownOdrlPolicy);
         assert_err(|c| c.odrl_policy.perpetual_fees_prohibited = false, DerivedCacheReceiptError::InvalidPcPaydownOdrlPolicy);
         assert_err(|c| c.odrl_policy.policy_id = "PROPRIETARY".into(), DerivedCacheReceiptError::InvalidPcPaydownOdrlPolicy);
+        assert_err(|c| c.odrl_policy.policy_id = " PC-PAYDOWN-1.0 ".into(), DerivedCacheReceiptError::InvalidPcPaydownOdrlPolicy);
     }
 }
